@@ -1143,7 +1143,7 @@ const cleanBase64 = base64Data.replace(/\s+/g, "");
 const binary = Uint8Array.from(atob(cleanBase64), c => c.charCodeAt(0));
 /*const */arrayBuffer = binary.slice().buffer;
         // KV key for download
-        const kvKey = `${emailId}-${filename}`;
+        const kvKey = `${emailId}-${filename}`.replace(/[^\w.\-]/g, "_");
 
         // Store binary in KV
         if (env.EMAIL_ATTACHMENTS_KV?.put) {
