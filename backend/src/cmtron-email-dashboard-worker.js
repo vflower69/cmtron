@@ -100,7 +100,7 @@ if (path.startsWith("/api/attachments/") && request.method === "GET") {
   const kvKey = decodeURIComponent(rawKey || "");
 
   // Basic safety validation
-  const SAFE_KEY_RE = /^[A-Za-z0-9._\-]{1,240}$/;
+  const SAFE_KEY_RE = /^[^<>:"|?*]{1,240}$/;
   if (!SAFE_KEY_RE.test(kvKey)) {
     return new Response(JSON.stringify({ error: "Invalid attachment key" }), {
       status: 400,
