@@ -1,11 +1,47 @@
-name = "evera-backend"
-main = "src/worker.ts"
-compatibility_date = "2024-09-01"
+# ======================================================
+#  Cellmetron Inbound Email Worker — Wrangler config
+# ======================================================
 
+# MUST match the name of your existing worker in the Cloudflare dashboard,
+# so your Email Routing rules ("Send to a Worker") keep pointing at it.
+name = "cmtron-email-inbound-worker"
+
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+# Do not create a *.workers.dev URL — this worker only receives email.
+workers_dev = false
+
+# Keep logs in the dashboard (Workers & Pages → worker → Logs)
+[observability]
+enabled = true
+
+# ------------------------------------------------------
+# KV: email log (full record of each inbound email)
+# Find the ID: npx wrangler kv namespace list
+# ------------------------------------------------------
+[[kv_namespaces]]
+binding = "EMAIL_LOG_KV"
+id = "REPLACE_WITH_EMAIL_LOG_KV_ID"
+
+# ------------------------------------------------------
+# KV: attachments (decoded binary files)
+# ------------------------------------------------------
+[[kv_namespaces]]
+binding = "EMAIL_ATTACHMENTS_KV"
+id = "REPLACE_WITH_EMAIL_ATTACHMENTS_KV_ID"
+
+# ------------------------------------------------------
+# D1: emails table
+# Find the name and ID: npx wrangler d1 list
+# ------------------------------------------------------
+[[d1_databases]]
+binding = "EMAIL_DB"
+database_name = "REPLACE_WITH_D1_DATABASE_NAME"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+# ------------------------------------------------------
+# Plain-text variables
+# ------------------------------------------------------
 [vars]
-STRIPE_SECRET_KEY = "sk_live_your_key_here"
-STRIPE_WEBHOOK_SECRET = "whsec_your_webhook_secret_here"
-FRONTEND_ORIGIN = "https://evera.github.io" # or your real GitHub Pages URL
-
-[d1_databases]
-evera_db = { binding = "DB", database_name = "evera-db" }
+OUTBOUND_WORKER_URL = "https://REPLACE-WITH-YOUR-OUTBOUND-WORKER.workers.dev"
