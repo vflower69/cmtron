@@ -4,9 +4,9 @@
 
 # MUST match the name of your existing worker in the Cloudflare dashboard,
 # so your Email Routing rules ("Send to a Worker") keep pointing at it.
-name = "cmtron-email-inbound-worker"
+name = "cmtron-email-inbound"
 
-main = "src/index.js"
+main = "src/cmtron-email-inbound-worker.js"
 compatibility_date = "2026-11-01"
 
 # Do not create a *.workers.dev URL — this worker only receives email.
@@ -22,14 +22,14 @@ enabled = true
 # ------------------------------------------------------
 [[kv_namespaces]]
 binding = "EMAIL_LOG_KV"
-id = "REPLACE_WITH_EMAIL_LOG_KV_ID"
+id = "d4a55f41221141258364f3c8467aecc0"
 
 # ------------------------------------------------------
 # KV: attachments (decoded binary files)
 # ------------------------------------------------------
 [[kv_namespaces]]
 binding = "EMAIL_ATTACHMENTS_KV"
-id = "REPLACE_WITH_EMAIL_ATTACHMENTS_KV_ID"
+id = "e87d61e091c0415cb02e507e40e9c003"
 
 # ------------------------------------------------------
 # D1: emails table
@@ -37,11 +37,11 @@ id = "REPLACE_WITH_EMAIL_ATTACHMENTS_KV_ID"
 # ------------------------------------------------------
 [[d1_databases]]
 binding = "EMAIL_DB"
-database_name = "REPLACE_WITH_D1_DATABASE_NAME"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_name = "email_db"
+database_id = "9be826f8-b2d0-49d3-954e-b0a4a2aa17f7"
 
 # ------------------------------------------------------
 # Plain-text variables
 # ------------------------------------------------------
 [vars]
-OUTBOUND_WORKER_URL = "https://REPLACE-WITH-YOUR-OUTBOUND-WORKER.workers.dev"
+OUTBOUND_WORKER_URL = "https://cmtron-email-outbound.cellmetron.com/"
