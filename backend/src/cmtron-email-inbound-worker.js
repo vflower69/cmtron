@@ -1,30 +1,14 @@
 // ======================================================
 //  Cellmetron Inbound Email Security Worker (Advanced)
+//  MIME parsing via postal-mime (npm install postal-mime)
 // ======================================================
+
+import PostalMime from "postal-mime";
 
 export default {
   async email(event, env, ctx) {
     try {
       await validateD1Schema(env);
-      // --------------------------------------------------
-      // Basic fields
-      // --------------------------------------------------
-      const from = event.from || "";
-      const to = event.to || "";
-      const subject =
-        (event.headers && event.headers.get("subject")) || "(no subject)";
-
-      // --------------------------------------------------
-      // Auth: DKIM / SPF / DMARC / ARC / IP
-      // --------------------------------------------------
-      const auth = extractAuthResults(event);
-      const clientIp = extractClientIp(event);
-
-      // --------------------------------------------------
-      // Body extraction (robust) + HTML → text
-      // --------------------------------------------------
-      //const rawBody = await extractEmailBody(event);
-      //const bodyText = normalizeBodyToText(rawBody);
 
       // --------------------------------------------------
       // ID
@@ -34,41 +18,46 @@ export default {
         .slice(2)}`;
 
       // --------------------------------------------------
-      // Attachments
+      // Parse the raw MIME message (stream can be read only once)
       // --------------------------------------------------
-      //const attachments = extractAttachments(event);
-      //const attachments = await processAttachments(event, env, id);
-      //console.log("Attachments processed:", attachments);
-      // Prefer the full raw MIME; fall back to other sources
-      
-// Prefer the full raw MIME; fall back to other sources
-let rawMime = "";
+      let parsed = {};
+      try {
+        const rawBytes = await new Response(event.raw).arrayBuffer();
+        parsed = await PostalMime.parse(rawBytes);
+      } catch (err) {
+        console.log(
+          JSON.stringify({ type: "mime_parse_error", id, error: String(err) })
+        );
+      }
 
-if (event && typeof event.raw === "string" && event.raw.length) {
-  rawMime = event.raw;
-  console.log("Using event.raw (length):", rawMime.length);
-}
+      // --------------------------------------------------
+      // Basic fields
+      // --------------------------------------------------
+      const from = event.from || "";
+      const to = event.to || "";
+      const subject =
+        parsed.subject ||
+        (event.headers && event.headers.get("subject")) ||
+        "(no subject)";
 
-// Fallback ONLY if event.raw is missing (rare)
-if (!rawMime) {
-  rawMime = await extractEmailBody(event);
+      // --------------------------------------------------
+      // Clean body: prefer text/plain, fall back to HTML → text
+      // --------------------------------------------------
+      const bodyText =
+        (parsed.text && parsed.text.trim()) ||
+        (parsed.html ? normalizeBodyToText(parsed.html) : "") ||
+        "(empty)";
 
-  console.log("Using extractEmailBody() fallback (length):", rawMime ? rawMime.length : 0);
-}
-const bodyText = normalizeBodyToText(rawMime);
-console.log("RAW length:", rawMime.length);
-console.log("Contains attachment header:", rawMime.includes("Content-Disposition: attachment"));
+      // --------------------------------------------------
+      // Auth: DKIM / SPF / DMARC / ARC / IP
+      // --------------------------------------------------
+      const auth = extractAuthResults(event);
+      const clientIp = extractClientIp(event);
 
-// Diagnostics
-console.log("RAW length:", rawMime.length);
-console.log("RAW head:", rawMime.slice(0, 800));
-console.log("RAW tail:", rawMime.slice(-800));
-console.log("Contains attachment header:", rawMime.includes("Content-Disposition: attachment"));
-
-// Call the robust extractor that splits by boundary and writes to KV
-const attachments = await extractAttachmentsFromRaw(rawMime, env, id);
-
-//console.log("Attachments saved to D1:", JSON.stringify(attachments));
+      // --------------------------------------------------
+      // Attachments (already decoded to binary by postal-mime)
+      // --------------------------------------------------
+      const attachments = await storeAttachments(parsed.attachments, env, id);
 
       // --------------------------------------------------
       // URL extraction
@@ -76,7 +65,7 @@ const attachments = await extractAttachmentsFromRaw(rawMime, env, id);
       const urls = extractUrls(bodyText);
 
       // --------------------------------------------------
-      // Scoring: spam (rules + Bayesian‑style), IP, URLs, attachments
+      // Scoring: spam (rules + Bayesian-style), IP, URLs, attachments
       // --------------------------------------------------
       const ruleSpamScore = scoreSpamRules(subject, bodyText);
       const bayesSpamScore = scoreBayesianSpam(subject, bodyText);
@@ -94,11 +83,7 @@ const attachments = await extractAttachmentsFromRaw(rawMime, env, id);
       // --------------------------------------------------
       // Unified risk score
       // --------------------------------------------------
-      const riskScore =
-        authScore +
-        ipScore +
-        urlScore +
-        attachmentScore;
+      const riskScore = authScore + ipScore + urlScore + attachmentScore;
 
       const isSpam = spamScore >= 5 || riskScore >= 10;
 
@@ -134,10 +119,10 @@ const attachments = await extractAttachmentsFromRaw(rawMime, env, id);
           attachmentScore,
           riskScore: safeRiskScore,
           isSpam: !!isSpam,
-          dkim: auth.dkim,
-          spf: auth.spf,
-          dmarc: auth.dmarc,
-          arc: auth.arc,
+          dkim: auth.dkim.result,
+          spf: auth.spf.result,
+          dmarc: auth.dmarc.result,
+          arc: auth.arc.result,
           clientIp,
           urlsCount: urls.length,
           attachmentsCount: attachments.length,
@@ -157,6 +142,7 @@ const attachments = await extractAttachmentsFromRaw(rawMime, env, id);
             to: safeTo,
             subject: safeSubject,
             body: safeBody,
+            html: parsed.html || null,
             ruleSpamScore,
             bayesSpamScore,
             spamScore: safeSpamScore,
@@ -180,118 +166,118 @@ const attachments = await extractAttachmentsFromRaw(rawMime, env, id);
 
       // --------------------------------------------------
       // D1 logging
-      //   (add columns: dkim_result, spf_result, dmarc_result,
-//    arc_result, risk_score, urls_json, attachments_json)
-// --------------------------------------------------
-// D1 logging
-try {
-  if (env.EMAIL_DB?.prepare) {
-    await env.EMAIL_DB
-      .prepare(
-        `INSERT INTO emails (
-           id,
-           from_addr,
-           to_addr,
-           subject,
-           body,
-           spam_score,
-           risk_score,
-           is_spam,
-           received_at,
-           dkim_result,
-           spf_result,
-           dmarc_result,
-           arc_result,
-           client_ip,
-           urls_json,
-           attachments_json
-         )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .bind(
-        id,
-        safeFrom,
-        safeTo,
-        safeSubject,
-        safeBody,
-        safeSpamScore,
-        safeRiskScore,
-        safeIsSpam,
-        safeTimestamp,
-        auth.dkim.result,
-        auth.spf.result,
-        auth.dmarc.result,
-        auth.arc.result,
-        clientIp,
-        JSON.stringify(urls),
-        JSON.stringify(attachments)
-      )
-      .run();
-  }
-} catch (err) {
-  console.log(
-    JSON.stringify({
-      type: "d1_insert_error",
-      id,
-      error: String(err)
-    })
-  );
+      // --------------------------------------------------
+      try {
+        if (env.EMAIL_DB?.prepare) {
+          await env.EMAIL_DB
+            .prepare(
+              `INSERT INTO emails (
+                 id,
+                 from_addr,
+                 to_addr,
+                 subject,
+                 body,
+                 spam_score,
+                 risk_score,
+                 is_spam,
+                 received_at,
+                 dkim_result,
+                 spf_result,
+                 dmarc_result,
+                 arc_result,
+                 client_ip,
+                 urls_json,
+                 attachments_json
+               )
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .bind(
+              id,
+              safeFrom,
+              safeTo,
+              safeSubject,
+              safeBody,
+              safeSpamScore,
+              safeRiskScore,
+              safeIsSpam,
+              safeTimestamp,
+              auth.dkim.result,
+              auth.spf.result,
+              auth.dmarc.result,
+              auth.arc.result,
+              clientIp,
+              JSON.stringify(urls),
+              JSON.stringify(attachments)
+            )
+            .run();
+        }
+      } catch (err) {
+        console.log(
+          JSON.stringify({ type: "d1_insert_error", id, error: String(err) })
+        );
 
-  // Fallback: KV-only log so you never lose the email
-  if (env.EMAIL_LOG_KV?.put) {
-    await env.EMAIL_LOG_KV.put(
-      `d1-failed-${id}`,
-      JSON.stringify({
-        id,
-        from: safeFrom,
-        to: safeTo,
-        subject: safeSubject,
-        body: safeBody,
-        spamScore: safeSpamScore,
-        riskScore: safeRiskScore,
-        isSpam,
-        dkim: auth.dkim,
-        spf: auth.spf,
-        dmarc: auth.dmarc,
-        arc: auth.arc,
-        clientIp,
-        urls,
-        attachments,
-        receivedAt: safeTimestamp,
-        d1Error: String(err)
-      })
-    );
-  }
-}
-
-// --------------------------------------------------
-// Auto‑BCC notification (runs for ALL inbound mail)
-// --------------------------------------------------
-try {
-  const bccAddress = "mikeliu89@hotmail.com";
-  // Clean body extraction (no metadata, no attachments)
-//const rawBody = await extractEmailBody(event);
-//const bodyTxt = normalizeBodyToText(rawBody);
-const bodyTxt = extractReadableBody(rawMime);
-
-  if (env.OUTBOUND_WORKER_URL) {
-    await fetch(env.OUTBOUND_WORKER_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        from: safeTo,                         // the Cellmetron address that received the email
-        to: bccAddress,                       // your notification inbox
-        subject: `[Notification] New email to ${safeTo}`,
-        text: bodyTxt                        // full email body
-      })
-    });
-  }
-} catch (err) {
-  console.log("Auto‑BCC error:", err);
-}
+        // Fallback: KV-only log so you never lose the email
+        if (env.EMAIL_LOG_KV?.put) {
+          await env.EMAIL_LOG_KV.put(
+            `d1-failed-${id}`,
+            JSON.stringify({
+              id,
+              from: safeFrom,
+              to: safeTo,
+              subject: safeSubject,
+              body: safeBody,
+              spamScore: safeSpamScore,
+              riskScore: safeRiskScore,
+              isSpam,
+              dkim: auth.dkim,
+              spf: auth.spf,
+              dmarc: auth.dmarc,
+              arc: auth.arc,
+              clientIp,
+              urls,
+              attachments,
+              receivedAt: safeTimestamp,
+              d1Error: String(err)
+            })
+          );
+        }
+      }
 
       // --------------------------------------------------
-      // Auth / risk‑based rejection / routing
+      // Auto-BCC notification (runs for ALL inbound mail)
+      // --------------------------------------------------
+      try {
+        const bccAddress = "mikeliu89@hotmail.com";
+
+        if (env.OUTBOUND_WORKER_URL) {
+          const attachmentList = attachments.length
+            ? "\n\n---\nAttachments:\n" +
+              attachments
+                .map(a => `- ${a.filename} (${a.contentType}, ${a.size} bytes)`)
+                .join("\n")
+            : "";
+
+          await fetch(env.OUTBOUND_WORKER_URL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              from: safeTo, // the address that received the email
+              to: bccAddress, // your notification inbox
+              subject: `[Notification] New email to ${safeTo}`,
+              text:
+                `From: ${safeFrom}\n` +
+                `Subject: ${safeSubject}\n\n` +
+                safeBody +
+                attachmentList
+            })
+          });
+        }
+      } catch (err) {
+        console.log("Auto-BCC error:", err);
+      }
+
+      // --------------------------------------------------
+      // Auth / risk-based rejection / routing
       // --------------------------------------------------
 
       // Hard reject: extremely suspicious mail
@@ -317,7 +303,7 @@ const bodyTxt = extractReadableBody(rawMime);
               text:
                 "Your message could not be delivered due to security concerns.\n\n" +
                 "Our system detected authentication and content issues " +
-                "that suggest this email may be unsafe.",
+                "that suggest this email may be unsafe."
             })
           });
         }
@@ -341,9 +327,9 @@ const bodyTxt = extractReadableBody(rawMime);
 
       /*
       // --------------------------------------------------
-      // Forwarding
+      // Forwarding (disabled)
       // --------------------------------------------------
-      const forwardTo = "emilyli889@gmail.com"; //routeDepartment(safeTo, isSpam);
+      const forwardTo = routeDepartment(safeTo, isSpam);
       if (env.OUTBOUND_WORKER_URL) {
         await fetch(env.OUTBOUND_WORKER_URL, {
           method: "POST",
@@ -354,30 +340,19 @@ const bodyTxt = extractReadableBody(rawMime);
             originalTo: safeTo,
             subject: safeSubject,
             text: safeBody,
-            ruleSpamScore,
-            bayesSpamScore,
             spamScore: safeSpamScore,
-            authScore,
-            ipScore,
-            urlScore,
-            attachmentScore,
             riskScore: safeRiskScore,
             isSpam,
             emailId: id,
-            dkim: auth.dkim,
-            spf: auth.spf,
-            dmarc: auth.dmarc,
-            arc: auth.arc,
-            clientIp,
             urls,
             attachments
           })
         });
       }
-*/
+      */
 
       // --------------------------------------------------
-      // Auto reply (only for low‑risk mail)
+      // Auto reply (only for low-risk mail)
       // --------------------------------------------------
       if (!isSpam && riskScore < 8) {
         const autoReply = buildAutoReply(safeTo, safeFrom, safeSubject);
@@ -394,6 +369,63 @@ const bodyTxt = extractReadableBody(rawMime);
     }
   }
 };
+
+// ======================================================
+//  Attachment storage (KV)
+// ======================================================
+
+async function storeAttachments(list, env, emailId) {
+  const attachments = [];
+  if (!Array.isArray(list)) return attachments;
+
+  for (let i = 0; i < list.length; i++) {
+    const att = list[i];
+    const filename = (att.filename || `attachment-${i}`).replace(/[\r\n]/g, "");
+    const contentType = att.mimeType || "application/octet-stream";
+    const content = att.content; // ArrayBuffer
+    const size = content ? content.byteLength : 0;
+    const kvKey = `${emailId}-${i}-${filename}`;
+
+    let stored = false;
+    try {
+      if (env.EMAIL_ATTACHMENTS_KV?.put && content) {
+        // KV values are limited to 25 MiB
+        if (size <= 25 * 1024 * 1024) {
+          await env.EMAIL_ATTACHMENTS_KV.put(kvKey, content, {
+            metadata: {
+              filename,
+              contentType,
+              disposition: att.disposition || null
+            }
+          });
+          stored = true;
+        } else {
+          console.log(`Attachment too large for KV: ${filename} (${size} bytes)`);
+        }
+      }
+    } catch (err) {
+      console.log(
+        JSON.stringify({
+          type: "attachment_store_error",
+          emailId,
+          filename,
+          error: String(err)
+        })
+      );
+    }
+
+    attachments.push({
+      filename,
+      contentType,
+      size,
+      disposition: att.disposition || null, // "attachment" | "inline" | null
+      contentId: att.contentId || null,
+      kvKey: stored ? kvKey : null
+    });
+  }
+
+  return attachments;
+}
 
 // ======================================================
 //  Auth: DKIM / SPF / DMARC / ARC / IP
@@ -425,46 +457,36 @@ function extractAuthResults(event) {
   const dkimResult = parseAuthHeaderFor(authHeader, "dkim");
   const spfResult =
     parseAuthHeaderFor(authHeader, "spf") || parseSpfHeader(receivedSpf);
-  const dmarcResult = parseDmarcHeader(dmarcHeader || authHeader);
-  const arcResult = parseArcHeader(arcHeader);
+  const dmarcResult =
+    parseAuthHeaderFor(authHeader, "dmarc") || parseDmarcHeader(dmarcHeader);
+  const arcResult =
+    parseAuthHeaderFor(authHeader, "arc") || parseArcHeader(arcHeader);
 
   return {
-    dkim: {
-      header: authHeader,
-      result: dkimResult || "unknown"
-    },
-    spf: {
-      header: receivedSpf || authHeader,
-      result: spfResult || "unknown"
-    },
-    dmarc: {
-      header: dmarcHeader || authHeader,
-      result: dmarcResult || "unknown"
-    },
-    arc: {
-      header: arcHeader,
-      result: arcResult || "unknown"
-    }
+    dkim: { header: authHeader, result: dkimResult || "unknown" },
+    spf: { header: receivedSpf || authHeader, result: spfResult || "unknown" },
+    dmarc: { header: dmarcHeader || authHeader, result: dmarcResult || "unknown" },
+    arc: { header: arcHeader, result: arcResult || "unknown" }
   };
 }
 
+// Returns just the result word, e.g. "pass" from "dkim=pass header.d=..."
 function parseAuthHeaderFor(header, mechanism) {
   if (!header) return null;
-  const lower = header.toLowerCase();
-  const idx = lower.indexOf(mechanism + "=");
-  if (idx === -1) return null;
-  const after = lower.slice(idx + mechanism.length + 1);
-  const token = after.split(";")[0].trim();
-  return token || null;
+  const re = new RegExp(`\\b${mechanism}=([a-z]+)`, "i");
+  const m = header.match(re);
+  return m ? m[1].toLowerCase() : null;
 }
 
 function parseSpfHeader(header) {
   if (!header) return null;
-  const lower = header.toLowerCase();
-  if (lower.includes("pass")) return "pass";
-  if (lower.includes("fail")) return "fail";
-  if (lower.includes("softfail")) return "softfail";
-  if (lower.includes("neutral")) return "neutral";
+  const lower = header.toLowerCase().trim();
+  // Check softfail before fail (fail is a substring of softfail)
+  if (lower.startsWith("softfail")) return "softfail";
+  if (lower.startsWith("pass")) return "pass";
+  if (lower.startsWith("fail")) return "fail";
+  if (lower.startsWith("neutral")) return "neutral";
+  if (lower.startsWith("none")) return "none";
   return null;
 }
 
@@ -481,79 +503,20 @@ function parseDmarcHeader(header) {
 function parseArcHeader(header) {
   if (!header) return null;
   const lower = header.toLowerCase();
-  if (lower.includes("pass")) return "pass";
-  if (lower.includes("fail")) return "fail";
-  if (lower.includes("none")) return "none";
+  if (lower.includes("arc=pass")) return "pass";
+  if (lower.includes("arc=fail")) return "fail";
+  if (lower.includes("arc=none")) return "none";
   return null;
 }
 
 function extractClientIp(event) {
   const headers = event.headers || new Map();
   const cfConnectingIp =
-    headers.get("cf-connecting-ip") ||
-    headers.get("CF-Connecting-IP") ||
-    "";
+    headers.get("cf-connecting-ip") || headers.get("CF-Connecting-IP") || "";
   const xForwardedFor =
-    headers.get("x-forwarded-for") ||
-    headers.get("X-Forwarded-For") ||
-    "";
+    headers.get("x-forwarded-for") || headers.get("X-Forwarded-For") || "";
 
   return cfConnectingIp || xForwardedFor.split(",")[0].trim() || "";
-}
-
-// ======================================================
-//  Robust Body Extraction
-// ======================================================
-
-async function extractEmailBody(event) {
-  try {
-    // 1️⃣ Try text() and html() first
-    if (typeof event.text === "function") {
-      const t = await event.text();
-      if (t?.trim()) return t;
-    }
-    if (typeof event.html === "function") {
-      const h = await event.html();
-      if (h?.trim()) return h;
-    }
-
-    // 2️⃣ Handle ReadableStream (event.body or event.raw)
-    const stream = event.body || event.raw;
-    if (stream && typeof stream.getReader === "function") {
-      const reader = stream.getReader();
-      const chunks = [];
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-      }
-      const totalLength = chunks.reduce((acc, c) => acc + c.length, 0);
-      const merged = new Uint8Array(totalLength);
-      let offset = 0;
-      for (const c of chunks) {
-        merged.set(c, offset);
-        offset += c.length;
-      }
-      return new TextDecoder("utf-8").decode(merged);
-    }
-
-    // 3️⃣ Handle ArrayBuffer or Blob
-    if (stream instanceof ArrayBuffer) {
-      return new TextDecoder("utf-8").decode(new Uint8Array(stream));
-    }
-    if (stream instanceof Blob) {
-      return await stream.text();
-    }
-
-    // 4️⃣ Fallbacks
-    if (event.data?.text) return event.data.text;
-    if (event.data?.html) return event.data.html;
-    if (typeof event.raw === "string") return event.raw;
-    return "(empty)";
-  } catch (err) {
-    console.error("extractEmailBody() failed:", err);
-    return "(empty)";
-  }
 }
 
 // ======================================================
@@ -561,82 +524,42 @@ async function extractEmailBody(event) {
 // ======================================================
 
 function normalizeBodyToText(body) {
-  if (!body) return "(empty)";
+  if (!body) return "";
   if (typeof body !== "string") body = String(body);
 
-  const looksHtml =
-    body.includes("<html") ||
-    body.includes("<body") ||
-    body.includes("<p") ||
-    body.includes("<br") ||
-    body.includes("</");
-
-  if (!looksHtml) return body;
-
-  let text = body.replace(/<\/p>/gi, "\n\n");
-  text = text.replace(/<br\s*\/?>/gi, "\n");
-  text = text.replace(/<head[\s\S]*?<\/head>/gi, "");
+  let text = body.replace(/<head[\s\S]*?<\/head>/gi, "");
   text = text.replace(/<style[\s\S]*?<\/style>/gi, "");
   text = text.replace(/<script[\s\S]*?<\/script>/gi, "");
+  text = text.replace(/<\/p>/gi, "\n\n");
+  text = text.replace(/<br\s*\/?>/gi, "\n");
   text = text.replace(/<\/div>/gi, "\n");
+  text = text.replace(/<\/tr>/gi, "\n");
   text = text.replace(/<\/h[1-6]>/gi, "\n");
+  // keep link targets visible so URL scoring still sees them
+  text = text.replace(/<a\s[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, "$2 ($1)");
   text = text.replace(/<[^>]+>/g, "");
+  text = text
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'");
   text = text.replace(/\r\n/g, "\n");
+  text = text.replace(/[ \t]+\n/g, "\n");
   text = text.replace(/\n{3,}/g, "\n\n");
-  text = text.trim();
-
-  return text || "(empty)";
+  return text.trim();
 }
 
 // ======================================================
-//  Attachment extraction + risk scoring
+//  Attachment risk scoring
 // ======================================================
-
-function extractAttachments(event) {
-  const attachments = [];
-
-  if (event.body?.attachments?.length) {
-    for (const a of event.body.attachments) {
-      attachments.push({
-        filename: a.filename || null,
-        contentType: a.type || a.contentType || null,
-        size: a.size || null
-      });
-    }
-  }
-
-  if (event.body?.parts?.length) {
-    for (const p of event.body.parts) {
-      const isAttachment =
-        p.disposition === "attachment" ||
-        p.disposition === "inline" ||
-        !!p.filename;
-
-      if (isAttachment) {
-        attachments.push({
-          filename: p.filename || null,
-          contentType: p.type || p.contentType || null,
-          size: p.size || (p.data ? String(p.data).length : null)
-        });
-      }
-    }
-  }
-
-  return attachments;
-}
 
 function scoreAttachmentRisk(attachments) {
   let score = 0;
   const riskyExtensions = [
-    ".exe",
-    ".scr",
-    ".bat",
-    ".cmd",
-    ".js",
-    ".vbs",
-    ".ps1",
-    ".jar",
-    ".msi"
+    ".exe", ".scr", ".bat", ".cmd", ".js",
+    ".vbs", ".ps1", ".jar", ".msi"
   ];
 
   for (const a of attachments) {
@@ -645,18 +568,14 @@ function scoreAttachmentRisk(attachments) {
 
     if (!name && !type) continue;
 
-    if (riskyExtensions.some(ext => name.endsWith(ext))) {
-      score += 4;
-    }
+    if (riskyExtensions.some(ext => name.endsWith(ext))) score += 4;
 
     if (type.includes("application/x-msdownload")) score += 4;
     if (type.includes("application/x-executable")) score += 4;
     if (type.includes("application/x-sh")) score += 3;
     if (type.includes("application/x-bat")) score += 3;
 
-    if (type.includes("application/zip") || name.endsWith(".zip")) {
-      score += 1;
-    }
+    if (type.includes("application/zip") || name.endsWith(".zip")) score += 1;
   }
 
   return score;
@@ -668,39 +587,34 @@ function scoreAttachmentRisk(attachments) {
 
 function extractUrls(text) {
   if (!text) return [];
-  const urlRegex =
-    /\bhttps?:\/\/[^\s)]+/gi;
+  const urlRegex = /\bhttps?:\/\/[^\s)<>"']+/gi;
   const matches = text.match(urlRegex) || [];
-  return matches.map(u => u.trim());
+  return [...new Set(matches.map(u => u.trim()))];
 }
 
 function scoreUrlReputation(urls) {
   let score = 0;
 
-  const suspiciousHosts = [
-    "bit.ly",
-    "tinyurl.com",
-    "goo.gl",
-    "t.co",
-    "ow.ly"
-  ];
+  const suspiciousHosts = ["bit.ly", "tinyurl.com", "goo.gl", "t.co", "ow.ly"];
 
   for (const url of urls) {
     const lower = url.toLowerCase();
+    let host = "";
+    try {
+      host = new URL(url).hostname.toLowerCase();
+    } catch {
+      host = "";
+    }
 
     if (lower.includes("@")) score += 2; // obfuscated
 
-    if (suspiciousHosts.some(h => lower.includes(h))) {
+    if (suspiciousHosts.some(h => host === h || host.endsWith("." + h))) {
       score += 2;
     }
 
-    if (lower.includes("login") || lower.includes("verify")) {
-      score += 2;
-    }
+    if (lower.includes("login") || lower.includes("verify")) score += 2;
 
-    if (lower.includes("crypto") || lower.includes("wallet")) {
-      score += 2;
-    }
+    if (lower.includes("crypto") || lower.includes("wallet")) score += 2;
   }
 
   return score;
@@ -714,36 +628,21 @@ function scoreIpReputation(ip) {
   if (!ip) return 1; // unknown IP, small penalty
 
   const privateRanges = [
-    "10.",
-    "192.168.",
-    "172.16.",
-    "172.17.",
-    "172.18.",
-    "172.19.",
-    "172.20.",
-    "172.21.",
-    "172.22.",
-    "172.23.",
-    "172.24.",
-    "172.25.",
-    "172.26.",
-    "172.27.",
-    "172.28.",
-    "172.29.",
-    "172.30.",
-    "172.31."
+    "10.", "192.168.",
+    "172.16.", "172.17.", "172.18.", "172.19.",
+    "172.20.", "172.21.", "172.22.", "172.23.",
+    "172.24.", "172.25.", "172.26.", "172.27.",
+    "172.28.", "172.29.", "172.30.", "172.31."
   ];
 
-  if (privateRanges.some(p => ip.startsWith(p))) {
-    return 0; // internal / private
-  }
+  if (privateRanges.some(p => ip.startsWith(p))) return 0; // internal / private
 
   // Very naive heuristic: unknown public IP gets small penalty
   return 1;
 }
 
 // ======================================================
-//  Spam scoring: rules + Bayesian‑style
+//  Spam scoring: rules + Bayesian-style
 // ======================================================
 
 function scoreSpamRules(subject, body) {
@@ -813,19 +712,19 @@ function computeAuthScore({ dkim, spf, dmarc, arc }, spamScore) {
   if (dkim.result === "pass") score += 0;
   else if (dkim.result === "neutral") score += 1;
   else if (dkim.result === "fail") score += 3;
-  else score += 2; // unknown
+  else score += 2; // unknown / none
 
   // SPF
   if (spf.result === "pass") score += 0;
   else if (spf.result === "neutral") score += 1;
   else if (spf.result === "softfail") score += 2;
   else if (spf.result === "fail") score += 3;
-  else score += 2; // unknown
+  else score += 2; // unknown / none
 
   // DMARC
   if (dmarc.result === "pass" || dmarc.result === "none") score += 0;
   else if (dmarc.result === "quarantine") score += 2;
-  else if (dmarc.result === "reject") score += 4;
+  else if (dmarc.result === "reject" || dmarc.result === "fail") score += 4;
   else score += 1; // unknown
 
   // ARC
@@ -846,45 +745,21 @@ function computeAuthScore({ dkim, spf, dmarc, arc }, spamScore) {
 function routeDepartment(to, isSpam) {
   if (isSpam) return "spam@sugi-global.com";
 
-  // For cellmetron.com
-  if (to.includes("research@cellmetron.com"))
-    return "research@cellmetron.com";
-  if (to.includes("press@cellmetron.com"))
-    return "press@cellmetron.com";
-  if (to.includes("retail@cellmetron.com"))
-    return "retail@cellmetron.com";
-  if (to.includes("investors@cellmetron.com"))
-    return "investor@cellmetron.com";
-  if (to.includes("support@cellmetron.com"))
-    return "support@cellmetron.com";
-  if (to.includes("info@cellmetron.com"))
-    return "info@cellmetron.com";
-  if (to.includes("hr@cellmetron.com"))
-    return "hr@cellmetron.com";
-  if (to.includes("mikelau@cellmetron.com"))
-    return "mikelau@cellmetron.com";
-  if (to.includes("emilyliu@cellmetron.com"))
-    return "emilyliu@cellmetron.com";
+  const domains = ["cellmetron.com", "sugihairproducts.com"];
+  const mailboxes = [
+    "research", "press", "retail", "investors",
+    "support", "info", "hr", "mikelau", "emilyliu"
+  ];
 
-  // For sugihairproducts.com
-  if (to.includes("research@sugihairproducts.com"))
-    return "research@sugihairproducts.com";
-  if (to.includes("press@sugihairproducts.com"))
-    return "press@sugihairproducts.com";
-  if (to.includes("retail@sugihairproducts.com"))
-    return "retail@sugihairproducts.com";
-  if (to.includes("investors@sugihairproducts.com"))
-    return "investor@sugihairproducts.com";
-  if (to.includes("support@sugihairproducts.com"))
-    return "support@sugihairproducts.com";
-  if (to.includes("info@sugihairproducts.com"))
-    return "info@sugihairproducts.com";
-  if (to.includes("hr@sugihairproducts.com"))
-    return "hr@sugihairproducts.com";
-  if (to.includes("mikelau@sugihairproducts.com"))
-    return "mikelau@sugihairproducts.com";
-  if (to.includes("emilyliu@sugihairproducts.com"))
-    return "emilyliu@sugihairproducts.com";
+  for (const domain of domains) {
+    for (const box of mailboxes) {
+      if (to.includes(`${box}@${domain}`)) {
+        // original code routed investors@ → investor@
+        const target = box === "investors" ? "investor" : box;
+        return `${target}@${domain}`;
+      }
+    }
+  }
 
   return "mikeliu89@hotmail.com";
 }
@@ -893,187 +768,115 @@ function routeDepartment(to, isSpam) {
 //  Auto Replies
 // ======================================================
 
+const STANDARD = "We’ve received your message and will respond within 2–3 business days.";
+
+const AUTO_REPLIES = {
+  // cellmetron.com
+  "research@cellmetron.com": {
+    opening: "Thanks for contacting Cellmetron Research.",
+    body: STANDARD,
+    signature: "— Cellmetron Research"
+  },
+  "press@cellmetron.com": {
+    opening: "Thanks for reaching out to Cellmetron press.",
+    body: "Our media team will review your inquiry and get back to you shortly.",
+    signature: "— Cellmetron Communications"
+  },
+  "support@cellmetron.com": {
+    opening: "Thanks for contacting Cellmetron Support.",
+    body: "Your ticket has been received. We aim to respond within 24 hours.",
+    signature: "— Cellmetron Support"
+  },
+  "hr@cellmetron.com": {
+    opening: "Thanks for contacting Cellmetron HR.",
+    body: STANDARD,
+    signature: "— Cellmetron HR"
+  },
+  "info@cellmetron.com": {
+    opening: "Thanks for contacting Cellmetron.",
+    body: STANDARD,
+    signature: "— Cellmetron"
+  },
+  "retail@cellmetron.com": {
+    opening: "Thanks for contacting Cellmetron Retail Team.",
+    body: STANDARD,
+    signature: "— Cellmetron Retail Team"
+  },
+  "investors@cellmetron.com": {
+    opening: "Thanks for contacting Cellmetron Investors Team.",
+    body: STANDARD,
+    signature: "— Cellmetron Investor Relations Team"
+  },
+
+  // sugihairproducts.com
+  "research@sugihairproducts.com": {
+    opening: "Thanks for contacting SUGi Hair Products Research.",
+    body: STANDARD,
+    signature: "— SUGi Hair Products Research"
+  },
+  "press@sugihairproducts.com": {
+    opening: "Thanks for reaching out to SUGi Hair Products press.",
+    body: "Our media team will review your inquiry and get back to you shortly.",
+    signature: "— SUGi Hair Products Communications"
+  },
+  "support@sugihairproducts.com": {
+    opening: "Thanks for contacting SUGi Hair Products Support.",
+    body: "Your ticket has been received. We aim to respond within 24 hours.",
+    signature: "— SUGi Hair Products Support"
+  },
+  "hr@sugihairproducts.com": {
+    opening: "Thanks for contacting SUGi Hair Products HR.",
+    body: STANDARD,
+    signature: "— SUGi Hair Products HR"
+  },
+  "info@sugihairproducts.com": {
+    opening: "Thanks for contacting SUGi Hair.",
+    body: STANDARD,
+    signature: "— SUGi Hair"
+  },
+  "retail@sugihairproducts.com": {
+    opening: "Thanks for contacting SUGi Hair Products Retail Team.",
+    body: STANDARD,
+    signature: "— SUGi Hair Products Retail Team"
+  },
+  "investors@sugihairproducts.com": {
+    opening: "Thanks for contacting SUGi Hair Products Investors Team.",
+    body: STANDARD,
+    signature: "— SUGi Hair Products Investor Relations Team"
+  },
+  "hello@sugihairproducts.com": {
+    opening: "Thanks for contacting SUGi Hair.",
+    body: STANDARD,
+    signature: "— SUGi Hair"
+  }
+};
+
 function buildAutoReply(to, from, subject) {
+  const lowerTo = (to || "").toLowerCase();
 
-  // For cellmetron.com
-  if (to.includes("research@cellmetron.com")) {
-    return {
-      to: from,
-      from: "research@cellmetron.com",
-      subject: `Re: ${subject}`,
-      text:
-        "Thanks for contacting Cellmetron Research.\n\n" +
-        "We’ve received your message and will respond within 2–3 business days.\n\n" +
-        "— Cellmetron Research"
-    };
-  }
-  if (to.includes("press@cellmetron.com")) {
-    return {
-      to: from,
-      from: "press@cellmetron.com",
-      subject: `Re: ${subject}`,
-      text:
-        "Thanks for reaching out to Cellmetron press.\n\n" +
-        "Our media team will review your inquiry and get back to you shortly.\n\n" +
-        "— Cellmetron Communications"
-    };
-  }
-  if (to.includes("support@cellmetron.com")) {
-    return {
-      to: from,
-      from: "support@cellmetron.com",
-      subject: `Re: ${subject}`,
-      text:
-        "Thanks for contacting Cellmetron Support.\n\n" +
-        "Your ticket has been received. We aim to respond within 24 hours.\n\n" +
-        "— Cellmetron Support"
-    };
-  }
-  if (to.includes("hr@cellmetron.com")) {
-    return {
-      to: from,
-      from: "hr@cellmetron.com",
-      subject: `Re: ${subject}`,
-      text:
-        "Thanks for contacting Cellmetron HR.\n\n" +
-        "We’ve received your message and will respond within 2–3 business days.\n\n" +
-        "— Cellmetron HR"
-    };
-  }
-  if (to.includes("info@cellmetron.com")) {
-    return {
-      to: from,
-      from: "info@cellmetron.com",
-      subject: `Re: ${subject}`,
-      text:
-        "Thanks for contacting Cellmetron.\n\n" +
-        "We’ve received your message and will respond within 2–3 business days.\n\n" +
-        "— Cellmetron"
-    };
-  }
-  if (to.includes("retail@cellmetron.com")) {
-    return {
-      to: from,
-      from: "retail@cellmetron.com",
-      subject: `Re: ${subject}`,
-      text:
-        "Thanks for contacting Cellmetron Retail Team.\n\n" +
-        "We’ve received your message and will respond within 2–3 business days.\n\n" +
-        "— Cellmetron Retail Team"
-    };
-  }
-  if (to.includes("investors@cellmetron.com")) {
-    return {
-      to: from,
-      from: "investors@cellmetron.com",
-      subject: `Re: ${subject}`,
-      text:
-        "Thanks for contacting Cellmetron Investors Team.\n\n" +
-        "We’ve received your message and will respond within 2–3 business days.\n\n" +
-        "— Cellmetron Investor Relations Team"
-    };
-  }
-
-  // For sugihairproducts.com
-    if (to.includes("research@sugihairproducts.com")) {
-    return {
-      to: from,
-      from: "research@sugihairproducts.com",
-      subject: `Re: ${subject}`,
-      text:
-        "Thanks for contacting SUGi Hair Products Research.\n\n" +
-        "We’ve received your message and will respond within 2–3 business days.\n\n" +
-        "— SUGi Hair Products Research"
-    };
-  }
-  if (to.includes("press@sugihairproducts.com")) {
-    return {
-      to: from,
-      from: "press@sugihairproducts.com",
-      subject: `Re: ${subject}`,
-      text:
-        "Thanks for reaching out to SUGi Hair Products press.\n\n" +
-        "Our media team will review your inquiry and get back to you shortly.\n\n" +
-        "— SUGi Hair Products Communications"
-    };
-  }
-  if (to.includes("support@sugihairproducts.com")) {
-    return {
-      to: from,
-      from: "support@sugihairproducts.com",
-      subject: `Re: ${subject}`,
-      text:
-        "Thanks for contacting SUGi Hair Products Support.\n\n" +
-        "Your ticket has been received. We aim to respond within 24 hours.\n\n" +
-        "— SUGi Hair Products Support"
-    };
-  }
-  if (to.includes("hr@sugihairproducts.com")) {
-    return {
-      to: from,
-      from: "hr@sugihairproducts.com",
-      subject: `Re: ${subject}`,
-      text:
-        "Thanks for contacting SUGi Hair Products HR.\n\n" +
-        "We’ve received your message and will respond within 2–3 business days.\n\n" +
-        "— SUGi Hair Products HR"
-    };
-  }
-  if (to.includes("info@sugihairproducts.com")) {
-    return {
-      to: from,
-      from: "info@sugihairproducts.com",
-      subject: `Re: ${subject}`,
-      text:
-        "Thanks for contacting SUGi Hair.\n\n" +
-        "We’ve received your message and will respond within 2–3 business days.\n\n" +
-        "— SUGi Hair"
-    };
-  }
-  if (to.includes("retail@sugihairproducts.com")) {
-    return {
-      to: from,
-      from: "retail@sugihairproducts.com",
-      subject: `Re: ${subject}`,
-      text:
-        "Thanks for contacting SUGi Hair Products Retail Team.\n\n" +
-        "We’ve received your message and will respond within 2–3 business days.\n\n" +
-        "— SUGi Hair Products Retail Team"
-    };
-  }
-  if (to.includes("investors@sugihairproducts.com")) {
-    return {
-      to: from,
-      from: "investors@sugihairproducts.com",
-      subject: `Re: ${subject}`,
-      text:
-        "Thanks for contacting SUGi Hair Products Investors Team.\n\n" +
-        "We’ve received your message and will respond within 2–3 business days.\n\n" +
-        "— SUGi Hair Products Investor Relations Team"
-    };
-  }
-  if (to.includes("hello@sugihairproducts.com")) {
-    return {
-      to: from,
-      from: "hello@sugihairproducts.com",
-      subject: `Re: ${subject}`,
-      text:
-        "Thanks for contacting SUGi Hair.\n\n" +
-        "We’ve received your message and will respond within 2–3 business days.\n\n" +
-        "— SUGi Hair"
-    };
+  for (const [address, reply] of Object.entries(AUTO_REPLIES)) {
+    if (lowerTo.includes(address)) {
+      return {
+        to: from,
+        from: address,
+        subject: `Re: ${subject}`,
+        text: `${reply.opening}\n\n${reply.body}\n\n${reply.signature}`
+      };
+    }
   }
 
   return null;
 }
 
+// ======================================================
+//  D1 schema check
+// ======================================================
+
 async function validateD1Schema(env) {
   if (!env.EMAIL_DB?.prepare) return;
 
   try {
-    const result = await env.EMAIL_DB
-      .prepare("PRAGMA table_info(emails);")
-      .all();
+    const result = await env.EMAIL_DB.prepare("PRAGMA table_info(emails);").all();
 
     const cols = (result?.results || result?.rows || []).map(r => r.name);
 
@@ -1109,275 +912,7 @@ async function validateD1Schema(env) {
     }
   } catch (err) {
     console.log(
-      JSON.stringify({
-        type: "d1_schema_validation_failed",
-        error: String(err)
-      })
+      JSON.stringify({ type: "d1_schema_validation_failed", error: String(err) })
     );
   }
-}
-
-async function processAttachments(event, env, emailId) {
-  const attachments = [];
-
-  // --------------------------------------------------
-  // 1. Standard MIME attachments (event.body.parts)
-  // --------------------------------------------------
-  var contentType;
-  var arrayBuffer;
-  if (event.body?.parts?.length) {
-    for (const part of event.body.parts) {
-      const isAttachment =
-        part.disposition === "attachment" ||
-        part.filename ||
-        part.name;
-
-      if (isAttachment && part.data) {
-        const filename = part.filename || part.name || "attachment.bin";
-        /*const */contentType = part.type || "application/octet-stream";
-        const base64Data = part.data;
-
-        // Decode base64 → Uint8Array
-        //const binary = Uint8Array.from(atob(base64Data), c => c.charCodeAt(0));
-const cleanBase64 = base64Data.replace(/\s+/g, "");
-const binary = Uint8Array.from(atob(cleanBase64), c => c.charCodeAt(0));
-/*const */arrayBuffer = binary.slice().buffer;
-        // KV key for download
-        const kvKey = `${emailId}-${filename}`.replace(/[^\w.\-]/g, "_");
-
-        // Store binary in KV
-        if (env.EMAIL_ATTACHMENTS_KV?.put) {
-        /* await env.EMAIL_ATTACHMENTS_KV.put(kvKey, binary, {
-            metadata: { contentType, filename }
-          }); 
-          await env.EMAIL_ATTACHMENTS_KV.put(kvKey, binary.buffer, {
-  metadata: { contentType, filename }
-});
-const arrayBuffer = binary.slice().buffer;
-await env.EMAIL_ATTACHMENTS_KV.put(kvKey, arrayBuffer, {
-  metadata: { contentType, filename }
-});*/
-
-await env.EMAIL_ATTACHMENTS_KV.put(kvKey, arrayBuffer, {
-  metadata: { contentType, filename }
-});
-
-        }
-
-        attachments.push({
-          filename,
-          contentType,
-          size: binary.length,
-          kvKey
-        });
-      }
-    }
-  }
-
-  // --------------------------------------------------
-  // 2. Fallback: detect attachments inside raw MIME
-  //    (handles forwarded emails, nested MIME, etc.)
-  // --------------------------------------------------
-if (typeof event.raw === "string" && event.raw.includes("Content-Disposition: attachment")) {
-  // Capture both quoted and unquoted filenames; tolerate extra whitespace and CRLFs
-  const matches = [
-    ...event.raw.matchAll(
-      /Content-Disposition:\s*attachment;[^]*?filename="?([^"\r\n]+)"?[^]*?Content-Transfer-Encoding:\s*base64\s*\r?\n([^]*?)(?=\r?\n--|--\r?\n|$)/gi
-    )
-  ];
-
-  console.log("Fallback matches:", matches.length);
-
-  for (const [, filename, base64Data] of matches) {
-    const cleanBase64 = base64Data.replace(/\r?\n/g, "").trim();
-    const binary = Uint8Array.from(atob(cleanBase64), c => c.charCodeAt(0));
-    const kvKey = `${emailId}-${filename}`;
-
-    if (env.EMAIL_ATTACHMENTS_KV?.put) {
-      /*await env.EMAIL_ATTACHMENTS_KV.put(kvKey, binary, {
-        metadata: { contentType: "application/octet-stream", filename }
-      });*/
-
-
-await env.EMAIL_ATTACHMENTS_KV.put(kvKey, arrayBuffer, {
-  metadata: { contentType, filename }
-});
-
-    }
-
-    attachments.push({
-      filename,
-      contentType: "application/octet-stream",
-      size: binary.length,
-      kvKey
-    });
-  }
-}
-
-console.log("Attachments processed:", JSON.stringify(attachments, null, 2));
-
-  return attachments;
-}
-
-// Call this from your inbound worker where you have the raw MIME text (e.g., `raw = await request.text()`)
-// emailId should be the id you use for the email record
-async function extractAttachmentsFromRaw(raw, env, emailId) {
-  const attachments = [];
-
-  // Diagnostics
-  console.log("RAW length:", raw ? raw.length : 0);
-  console.log("RAW head:", raw ? raw.slice(0, 800) : "");
-  console.log("RAW tail:", raw ? raw.slice(-800) : "");
-
-  if (!raw || !raw.includes("Content-Disposition: attachment")) {
-    console.log("No attachment header found in raw");
-    return attachments;
-  }
-
-  // Try to find boundary from the top Content-Type header
-  let boundary = null;
-  const ctMatch = raw.match(/Content-Type:[^\r\n]*boundary="?([^"\r\n;]+)"?/i);
-  if (ctMatch) {
-    boundary = ctMatch[1];
-    console.log("Detected boundary from header:", boundary);
-  } else {
-    // fallback: try to find any --_000_ or --_004_ style boundary lines
-    const bMatch = raw.match(/--(_\d+[A-Za-z0-9_-]+)/);
-    if (bMatch) {
-      boundary = bMatch[1];
-      console.log("Fallback boundary detected:", boundary);
-    }
-  }
-
-  if (!boundary) {
-    console.log("No boundary detected; trying tolerant regex fallback");
-    // tolerant fallback: find any lines that look like --<token>
-    const anyBoundary = raw.match(/^\s*--([A-Za-z0-9_\-]{8,})/m);
-    if (anyBoundary) {
-      boundary = anyBoundary[1];
-      console.log("Any-boundary fallback:", boundary);
-    }
-  }
-
-  // Build boundary delimiter
-  const delim = boundary ? `--${boundary}` : null;
-
-  // If we have a boundary, split into parts; otherwise fallback to regex scanning
-  let parts = [];
-  if (delim) {
-    // split on boundary lines (allow optional trailing --)
-    parts = raw.split(new RegExp(`\\r?\\n?${delim}(?:--)?\\r?\\n`, "g"));
-    console.log("Parts count (by boundary):", parts.length);
-  } else {
-    // fallback: split by common multipart markers
-    parts = raw.split(/\r?\n--[_A-Za-z0-9-]{6,}\r?\n/g);
-    console.log("Parts count (fallback split):", parts.length);
-  }
-
-  // For each part, check for attachment disposition and base64 block
-  for (let i = 0; i < parts.length; i++) {
-    const p = parts[i];
-    if (!p || !/Content-Disposition:\s*attachment/i.test(p)) continue;
-
-    // Try to extract filename (quoted or unquoted)
-    let filename = null;
-    const fnMatch = p.match(/filename="?([^"\r\n;]+)"?/i);
-    if (fnMatch) filename = fnMatch[1].trim();
-
-    // Try to extract content-type if present
-    let contentType = "application/octet-stream";
-    const ctPart = p.match(/Content-Type:\s*([^\r\n;]+)/i);
-    if (ctPart) contentType = ctPart[1].trim();
-
-    // Find base64 block: look for Content-Transfer-Encoding: base64 then the following block until next boundary
-    const base64Match = p.match(/Content-Transfer-Encoding:\s*base64\s*\r?\n([\s\S]*)$/i);
-    let base64Data = null;
-    if (base64Match) {
-      base64Data = base64Match[1];
-      // strip trailing boundary markers if present
-      base64Data = base64Data.replace(/\r?\n--[_A-Za-z0-9-]{6,}.*$/s, "");
-      // remove any leading/trailing whitespace/newlines
-      base64Data = base64Data.replace(/^\s+|\s+$/g, "");
-    } else {
-      // Another fallback: try to capture the first long base64-looking block in the part
-      const alt = p.match(/([A-Za-z0-9+/=\r\n]{100,})/);
-      if (alt) base64Data = alt[1].replace(/\r?\n/g, "");
-    }
-
-    if (!base64Data) {
-      console.log(`Part ${i}: attachment header found but no base64 block for filename=${filename}`);
-      continue;
-    }
-
-    try {
-      // Clean base64 and decode
-      const clean = base64Data.replace(/\r?\n/g, "").trim();
-      const binary = Uint8Array.from(atob(clean), c => c.charCodeAt(0));
-      const safeFilename = filename || `attachment-${i}`;
-      const kvKey = `${emailId}-${safeFilename}`;
-
-      // KV put (ensure binding exists)
-      if (!env.EMAIL_ATTACHMENTS_KV || !env.EMAIL_ATTACHMENTS_KV.put) {
-        console.log("EMAIL_ATTACHMENTS_KV binding missing or not available");
-      } else {
-        /*await env.EMAIL_ATTACHMENTS_KV.put(kvKey, binary, {
-          metadata: { filename: safeFilename, contentType }
-        });
-        await env.EMAIL_ATTACHMENTS_KV.put(kvKey, binary.buffer, {
-  metadata: { contentType, filename }
-});
-await env.EMAIL_ATTACHMENTS_KV.put(kvKey, arrayBuffer, {
-  metadata: { filename: safeFilename, contentType }
-});*/
-const clean = base64Data.replace(/\s+/g, "");
-const binary = Uint8Array.from(atob(clean), c => c.charCodeAt(0));
-const arrayBuffer = binary.slice().buffer;
-await env.EMAIL_ATTACHMENTS_KV.put(kvKey, arrayBuffer, {
-  metadata: { filename: safeFilename, contentType }
-});
-
-        console.log("kv_put OK for", kvKey);
-      }
-
-      attachments.push({
-        filename: safeFilename,
-        contentType,
-        size: binary.length,
-        kvKey
-      });
-    } catch (err) {
-      console.log("Error decoding/putting attachment:", err && err.stack ? err.stack : String(err));
-    }
-  }
-
-  console.log("Attachments processed (final):", JSON.stringify(attachments, null, 2));
-  return attachments;
-}
-
-function extractReadableBody(rawMime) {
-  // 1. Try text/plain first
-  const plainMatch = rawMime.match(
-    /Content-Type:\s*text\/plain[^]*?\r?\n\r?\n([^]*?)(?=\r?\n--)/i
-  );
-  if (plainMatch && plainMatch[1]) {
-    return plainMatch[1]
-      .replace(/=\r?\n/g, "")        // remove quoted-printable soft breaks
-      .replace(/=([0-9A-F]{2})/gi, (m, hex) => String.fromCharCode(parseInt(hex, 16)))
-      .trim();
-  }
-
-  // 2. Fallback: extract text/html
-  const htmlMatch = rawMime.match(
-    /Content-Type:\s*text\/html[^]*?\r?\n\r?\n([^]*?)(?=\r?\n--)/i
-  );
-  if (htmlMatch && htmlMatch[1]) {
-    const html = htmlMatch[1]
-      .replace(/=\r?\n/g, "")
-      .replace(/=([0-9A-F]{2})/gi, (m, hex) => String.fromCharCode(parseInt(hex, 16)));
-
-    // strip HTML tags
-    return html.replace(/<[^>]+>/g, "").trim();
-  }
-
-  return "(empty)";
 }
